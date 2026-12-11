@@ -1763,6 +1763,7 @@ class NaviTuiApp(KitApp):
             self._tint_from_art(None)
         self._render_queue()
         self._refresh_song_markers()
+        self._refresh_open_lyrics(song)
         self._persist_queue()
         self._announce(track_change=True)
         self._prefetch_next()
@@ -2496,9 +2497,26 @@ class NaviTuiApp(KitApp):
             return
         self._fetch_lyrics(song)
 
-    @work(exclusive=True, group="lyrics")
-    async def _fetch_lyrics(self, song: Song) -> None:
-        # prefer timed (synced) lyrics; fall back to the plain getLyrics path
+    def _refresh_open_lyrics(self, song: Song) -> None:
+        for screen in self.screen_stack:
+            if isinstance(screen, LyricsModal):
+                self._fetch_lyrics_into(song, screen)
+                break
+
+    def _lyrics_saved(self, song: Song):
+        def _saved(plain: str, new_synced: list[tuple[float, str]]) -> None:
+            # keep the zen splash in sync if this song is the one on screen
+            if self.queue.current is not None and self.queue.current.id == song.id:
+                self._zen_lyrics = new_synced
+                self._zen_lyrics_for = song.id
+
+        return _saved
+
+    async def _resolve_lyrics(self, song: Song) -> tuple[str, list[tuple[float, str]] | None]:
+        # prefer timed (synced) lyrics; fall back to plain server lyrics, then
+        # to a local cache / external sources so songs the server doesn't know still work
+        from navitui import lyrics as lyricsmod
+
         synced = None
         get_synced = getattr(self.client, "get_synced_lyrics", None)
         if get_synced is not None:
@@ -2513,10 +2531,49 @@ class NaviTuiApp(KitApp):
             except Exception:
                 text = ""
         if not synced and not text.strip():
+            cached = lyricsmod.load_cached(self.dirs.cache_dir, song.id)
+            if cached is not None:
+                text, synced = cached
+        if not synced and not text.strip() and not self._offline:
+            text, synced = await lyricsmod.fetch_lyrics(
+                song.artist, song.title, song.album, song.duration
+            )
+            if synced or text.strip():
+                lyricsmod.save_cached(self.dirs.cache_dir, song.id, text, synced)
+        if not synced and not text.strip():
+            return "", None
+        return text, synced
+
+    @work(exclusive=True, group="lyrics")
+    async def _fetch_lyrics_into(self, song: Song, modal: LyricsModal) -> None:
+        text, synced = await self._resolve_lyrics(song)
+        try:
+            modal.set_song(
+                f"{song.title} — {song.artist}",
+                text,
+                synced=synced,
+                song_id=song.id,
+                cache_dir=self.dirs.cache_dir,
+                on_saved=self._lyrics_saved(song),
+            )
+        except Exception:
+            return
+
+    @work(exclusive=True, group="lyrics")
+    async def _fetch_lyrics(self, song: Song) -> None:
+        text, synced = await self._resolve_lyrics(song)
+        if not synced and not text.strip():
             self.notify(f"no lyrics found for {song.title}", timeout=3)
             return
         self.push_screen(
-            LyricsModal(f"{song.title} — {song.artist}", text, synced=synced)
+            LyricsModal(
+                f"{song.title} — {song.artist}",
+                text,
+                synced=synced,
+                song_id=song.id,
+                cache_dir=self.dirs.cache_dir,
+                on_saved=self._lyrics_saved(song),
+            )
         )
 
     def action_share(self) -> None:
@@ -3098,13 +3155,26 @@ class NaviTuiApp(KitApp):
 
     @work(exclusive=True, group="zen-lyrics")
     async def _fetch_zen_lyrics(self, song: Song) -> None:
+        from navitui import lyrics as lyricsmod
+
+        synced = None
         get_synced = getattr(self.client, "get_synced_lyrics", None)
-        if get_synced is None:
-            return
-        try:
-            synced = await get_synced(song.id)
-        except Exception:
-            synced = None
+        if get_synced is not None:
+            try:
+                synced = await get_synced(song.id)
+            except Exception:
+                synced = None
+        if not synced:
+            cached = lyricsmod.load_cached(self.dirs.cache_dir, song.id)
+            if cached is not None:
+                _, synced = cached
+        if not synced and not self._offline:
+            _, synced = await lyricsmod.fetch_lyrics(
+                song.artist, song.title, song.album, song.duration
+            )
+            if synced:
+                # cache the synced result; keep plain empty if we didn't fetch it
+                lyricsmod.save_cached(self.dirs.cache_dir, song.id, "", synced)
         # only apply if we're still in zen and on the same song
         if self._zen and self.queue.current is not None and self.queue.current.id == song.id:
             self._zen_lyrics = synced
