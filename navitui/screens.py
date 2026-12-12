@@ -211,6 +211,10 @@ class LyricsModal(ModalScreen):
     Synced lines are `(start_seconds, text)` tuples; the app heartbeat calls
     `tick(position)` at 8fps to advance the highlighted line and keep it
     centered. No timer of its own — one heartbeat drives everything.
+
+    When plain lyrics are available but no synced timing exists, `m` enters a
+    small stamp mode: play the track and press space/enter to stamp the current
+    playback time onto each line in order, then `s` saves the result locally.
     """
 
     BINDINGS = [
@@ -236,18 +240,35 @@ class LyricsModal(ModalScreen):
     }
     LyricsModal Static { background: $kit-modal-bg; }
     LyricsModal #lyrics-head { height: 1; }
+    LyricsModal #lyrics-hint { height: 1; margin-top: 1; }
     LyricsModal #lyrics-body { height: auto; max-height: 32; scrollbar-size-vertical: 1; }
     LyricsModal #lyrics-text { height: auto; }
     """
 
     def __init__(
-        self, title: str, lyrics: str = "", synced: list[tuple[float, str]] | None = None
+        self,
+        title: str,
+        lyrics: str = "",
+        synced: list[tuple[float, str]] | None = None,
+        *,
+        song_id: str | None = None,
+        cache_dir=None,
+        on_saved=None,
     ) -> None:
         super().__init__()
         self._title = title
         self._lyrics = lyrics
         self._synced = synced
+        self._song_id = song_id
+        self._cache_dir = cache_dir
+        self._on_saved = on_saved
         self._current = -1  # index of the active synced line
+        self._last_position = 0.0
+        # stamp mode (make synced lyrics from plain lines)
+        self._stamp_mode = False
+        self._stamp_lines: list[str] = []
+        self._stamp_index = 0
+        self._stamped: list[tuple[float, str]] = []
 
     def compose(self) -> ComposeResult:
         from ricekit.widgets import KitScroll
@@ -255,15 +276,47 @@ class LyricsModal(ModalScreen):
         with Vertical(id="lyrics-box"):
             with Horizontal(id="lyrics-head"):
                 yield Static(Text(self._title, style=f"bold {palette.sub}"), id="lyrics-title")
-                if self._synced:
-                    # subtle indicator that lines are timed (clock glyph)
-                    badge = Text(f"  {icons.CLOCK} ", style=palette.blue)
-                    badge.append("synced", style=palette.dim)
-                    yield Static(badge, id="lyrics-badge")
+                yield Static(self._badge_text(), id="lyrics-badge")
             with KitScroll(id="lyrics-body"):
                 yield Static(self._render_lyrics(), id="lyrics-text")
+            yield Static(self._hint_text(), id="lyrics-hint")
+
+    def _badge_text(self) -> Text:
+        if self._stamp_mode:
+            badge = Text(f"  {icons.CLOCK} ", style=palette.yellow)
+            badge.append("stamp", style=palette.dim)
+            return badge
+        if self._synced:
+            badge = Text(f"  {icons.CLOCK} ", style=palette.blue)
+            badge.append("synced", style=palette.dim)
+            return badge
+        return Text("")
+
+    def _hint_text(self) -> Text:
+        t = Text()
+        if self._stamp_mode:
+            t.append("space/enter", style=palette.blue)
+            t.append(" stamp  ", style=palette.vfaint)
+            t.append("backspace", style=palette.blue)
+            t.append(" undo  ", style=palette.vfaint)
+            t.append("s", style=palette.blue)
+            t.append(" save  ", style=palette.vfaint)
+            t.append("esc", style=palette.blue)
+            t.append(" cancel", style=palette.vfaint)
+            return t
+        if not self._synced and self._lyrics.strip() and self._song_id and self._cache_dir is not None:
+            t.append("m", style=palette.blue)
+            t.append(" make synced  ", style=palette.vfaint)
+            t.append("L/esc", style=palette.blue)
+            t.append(" close", style=palette.vfaint)
+            return t
+        t.append("L/esc", style=palette.blue)
+        t.append(" close", style=palette.vfaint)
+        return t
 
     def _render_lyrics(self) -> Text:
+        if self._stamp_mode:
+            return self._render_stamp()
         if not self._synced:
             return Text(f"\n{self._lyrics}\n", style=palette.text)
         out = Text("\n")
@@ -278,15 +331,79 @@ class LyricsModal(ModalScreen):
         out.append("\n")
         return out
 
+    def _render_stamp(self) -> Text:
+        out = Text("\n")
+        for i, line in enumerate(self._stamp_lines):
+            stamped = i < len(self._stamped)
+            if i == self._stamp_index:
+                style = f"bold {palette.blue}"
+                prefix = f"{icons.PLAY_FILLED} "
+            elif stamped:
+                style = palette.dim
+                prefix = f"{icons.CHECK} "
+            else:
+                style = palette.sub
+                prefix = "  "
+            out.append(prefix, style=palette.green if stamped else palette.blue)
+            out.append((line or " ") + "\n", style=style)
+        out.append("\n")
+        if self._stamped:
+            last = self._stamped[-1][0]
+            m, s = divmod(int(max(0, last)), 60)
+            out.append(f"last stamp {m:02d}:{s:02d}", style=palette.vfaint)
+            out.append("\n")
+        return out
+
     def on_mount(self) -> None:
         pop_in(self.query_one("#lyrics-box"))
         settle_pop_in(self, "#lyrics-box")
         self.query_one("#lyrics-body").focus()
 
+    def _refresh_view(self) -> None:
+        try:
+            self.query_one("#lyrics-text", Static).update(self._render_lyrics())
+            self.query_one("#lyrics-badge", Static).update(self._badge_text())
+            self.query_one("#lyrics-hint", Static).update(self._hint_text())
+        except Exception:
+            return
+
+    def set_song(
+        self,
+        title: str,
+        lyrics: str = "",
+        synced: list[tuple[float, str]] | None = None,
+        *,
+        song_id: str | None = None,
+        cache_dir=None,
+        on_saved=None,
+    ) -> None:
+        self._title = title
+        self._lyrics = lyrics or ""
+        self._synced = synced
+        self._song_id = song_id
+        self._cache_dir = cache_dir
+        self._on_saved = on_saved
+        self._current = -1
+        self._stamp_mode = False
+        self._stamp_lines = []
+        self._stamp_index = 0
+        self._stamped = []
+        try:
+            self.query_one("#lyrics-title", Static).update(Text(self._title, style=f"bold {palette.sub}"))
+            if not self._synced and not self._lyrics.strip():
+                self.query_one("#lyrics-text", Static).update(Text("\nno lyrics found\n", style=palette.dim))
+                self.query_one("#lyrics-badge", Static).update(Text(""))
+                self.query_one("#lyrics-hint", Static).update(self._hint_text())
+                return
+        except Exception:
+            pass
+        self._refresh_view()
+
     def tick(self, position: float) -> None:
         """Advance the highlighted synced line from playback position (called
         by the app heartbeat). No-op for plain lyrics; never raises."""
-        if not self._synced:
+        self._last_position = position
+        if not self._synced or self._stamp_mode:
             return
         idx = -1
         for i, (start, _) in enumerate(self._synced):
@@ -307,12 +424,110 @@ class LyricsModal(ModalScreen):
         except Exception:
             return  # mid-teardown race
 
+    def on_key(self, event) -> None:
+        if not self._stamp_mode:
+            if event.key == "m" and not self._synced and self._lyrics.strip() and self._song_id and self._cache_dir is not None:
+                self._enter_stamp_mode()
+                event.stop()
+            return
+        # stamp mode owns these keys so they don't trigger transport bindings
+        if event.key in ("space", "enter"):
+            self._stamp_current()
+            event.stop()
+            event.prevent_default()
+        elif event.key == "backspace":
+            self._unstamp()
+            event.stop()
+            event.prevent_default()
+        elif event.key in ("j", "down"):
+            self._stamp_index = min(self._stamp_index + 1, max(0, len(self._stamp_lines) - 1))
+            self._refresh_view()
+            event.stop()
+            event.prevent_default()
+        elif event.key in ("k", "up"):
+            self._stamp_index = max(0, self._stamp_index - 1)
+            self._refresh_view()
+            event.stop()
+            event.prevent_default()
+        elif event.key == "s":
+            self._save_stamped()
+            event.stop()
+            event.prevent_default()
+        elif event.key == "escape":
+            self._stamp_mode = False
+            self._refresh_view()
+            event.stop()
+            event.prevent_default()
+
+    def _enter_stamp_mode(self) -> None:
+        lines = [line.rstrip() for line in (self._lyrics or "").splitlines()]
+        # keep empty lines as breath markers but drop a trailing blank run
+        while lines and not lines[-1].strip():
+            lines.pop()
+        if not lines:
+            return
+        self._stamp_lines = lines
+        self._stamp_index = 0
+        self._stamped = []
+        self._stamp_mode = True
+        self._refresh_view()
+
+    def _stamp_current(self) -> None:
+        if not self._stamp_lines or self._stamp_index >= len(self._stamp_lines):
+            return
+        stamp = (max(0.0, float(self._last_position)), self._stamp_lines[self._stamp_index])
+        if self._stamp_index < len(self._stamped):
+            self._stamped[self._stamp_index] = stamp
+        else:
+            self._stamped.append(stamp)
+        if self._stamp_index < len(self._stamp_lines) - 1:
+            self._stamp_index += 1
+        self._refresh_view()
+
+    def _unstamp(self) -> None:
+        if not self._stamped:
+            self._stamp_index = max(0, self._stamp_index - 1)
+            self._refresh_view()
+            return
+        # undo the last stamped line and move back to it
+        target = min(len(self._stamped) - 1, self._stamp_index)
+        if target < 0:
+            return
+        self._stamped = self._stamped[:target]
+        self._stamp_index = target
+        self._refresh_view()
+
+    def _save_stamped(self) -> None:
+        if not self._stamped or not self._song_id or self._cache_dir is None:
+            return
+        from navitui import lyrics as lyricsmod
+
+        synced = sorted(self._stamped, key=lambda item: item[0])
+        plain = "\n".join(self._stamp_lines)
+        lyricsmod.save_cached(self._cache_dir, self._song_id, plain, synced)
+        self._synced = synced
+        self._lyrics = plain
+        self._stamp_mode = False
+        self._current = -1
+        self._refresh_view()
+        if callable(self._on_saved):
+            try:
+                self._on_saved(plain, synced)
+            except Exception:
+                pass
+
     def action_close_modal(self) -> None:
+        if self._stamp_mode:
+            self._stamp_mode = False
+            self._refresh_view()
+            return
         self.dismiss(None)
 
     # forward the transport keys to the app so playback works while lyrics are
     # open; each is a thin, defensive shim (the app owns the real logic)
     def action_app_play_pause(self) -> None:
+        if self._stamp_mode:
+            return
         try:
             self.app.action_play_pause()
         except Exception:
@@ -330,9 +545,9 @@ class LyricsModal(ModalScreen):
         except Exception:
             pass
 
-    def action_app_seek(self, seconds: int) -> None:
+    def action_app_seek(self, seconds: str) -> None:
         try:
-            self.app.action_seek(seconds)
+            self.app._seek(int(seconds))
         except Exception:
             pass
 
