@@ -25,6 +25,12 @@ def _image_class():
     kind = os.environ.get("NAVITUI_ART", "auto").lower()
     if kind == "off":
         return None
+    # tmux can confuse auto-detection; prefer kitty passthrough when available
+    if kind == "auto" and os.environ.get("TMUX"):
+        if os.environ.get("KITTY_WINDOW_ID") or os.environ.get("KITTY_PID"):
+            kind = "tgp"
+        else:
+            kind = "halfcell"
     try:
         from textual_image import widget as tiw
 
