@@ -1,9 +1,14 @@
+# Go
+dist/
+*.exe
+*.test
+*.out
+go.work
+
+# Python (legacy — removed)
 __pycache__/
 *.egg-info/
 .venv/
-dist/
 build/
-assets/*.svg
-assets/*.png
-!assets/shot-*.png
-memory/
+
+.DS_Store
